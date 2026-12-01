@@ -46,7 +46,9 @@ const REMINDER_OPTIONS = [[259200, "за 3 дня"], [86400, "за сутки"],
 const DEFAULT_REMINDERS = [86400, 10800];
 const SEARCH_LIMIT = 15;
 const DIRECT_BROADCAST_LIMIT = 40; // лимит бесплатного Worker — 50 запросов за вызов
-const WATCHDOG_MAX_AGE = 3600; // сек без отчёта о проверке Moodle — повод написать админу
+const WATCHDOG_MAX_AGE = 3600; // сек без сохранённого отчёта — повод написать админу
+const REPORT_SAVE_INTERVAL = 30 * 60; // неизменившийся отчёт сохраняем не чаще раза в 30 минут
+const MOODLE_RUNS_API = "https://api.github.com/repos/ekkidoshik/Moodle_bot/actions/workflows/415158425/runs?branch=main&status=completed&per_page=1";
 let ORIGIN = ""; // адрес этого Worker, нужен для ссылки на календарь
 const DEADLINES_LIST_DAYS = 14;
 const WEEKDAYS = ["вс", "пн", "вт", "ср", "чт", "пт", "сб"];
@@ -165,11 +167,11 @@ export default {
       }
       if (request.method === "POST" && url.pathname === "/api/report") {
         // KV бесплатно — 1000 записей в сутки, а отчёт приходит каждые несколько минут:
-        // пишем, если что-то поменялось или сохранённому отчёту больше 20 минут (сторожу хватит)
+        // пишем, если что-то поменялось или сохранённому отчёту не меньше 30 минут (сторожу хватит)
         const report = await request.json();
         const prev = await env.BOT_KV.get("report", "json");
         const strip = (r) => JSON.stringify({ ...r, ts: 0, time: "", state_bytes: 0 });
-        const fresh = prev && prev.ts && report.ts - prev.ts < 20 * 60;
+        const fresh = prev && prev.ts && report.ts - prev.ts < REPORT_SAVE_INTERVAL;
         if (!(prev && fresh && strip(prev) === strip(report))) {
           await env.BOT_KV.put("report", JSON.stringify(report));
         }
@@ -767,9 +769,9 @@ async function watchdog(env) {
   const state = (await env.BOT_KV.get("watchdog", "json")) || { alerted: false };
   if (stale === state.alerted) return;
   await send(env, String(catalog.admin).trim(), stale
-    ? `⚠️ Бот не проверял Moodle больше часа (последняя проверка: ${esc(report.time)}). ` +
+    ? `⚠️ Нет свежего сохранённого отчёта Moodle больше часа (последний: ${esc(report.time)}). ` +
       "Проверьте cron-job и вкладку Actions в GitHub."
-    : `✅ Проверки Moodle снова идут (последняя: ${esc(report.time)}).`);
+    : `✅ Отчёты о проверках Moodle снова поступают (последний: ${esc(report.time)}).`);
   await env.BOT_KV.put("watchdog", JSON.stringify({ alerted: stale }));
 }
 
@@ -945,8 +947,38 @@ async function setupSupportWebhook(env, chatId, origin) {
     "Webhook подключён. Нажмите «Начать» у отдельного бота и повторите /support_setup.");
 }
 
+// GitHub опрашиваем только по /stats; никаких дополнительных записей в KV.
+async function latestMoodleRunText() {
+  try {
+    const response = await fetch(MOODLE_RUNS_API, {
+      headers: {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "Moodle-Telegram-Bot",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!response.ok) return null;
+    const run = (await response.json()).workflow_runs?.[0];
+    if (!run || run.status !== "completed" || !run.updated_at) return null;
+    const date = new Date(run.updated_at);
+    if (!Number.isFinite(date.getTime())) return null;
+    const stamp = new Intl.DateTimeFormat("ru-RU", {
+      timeZone: "Europe/Moscow", day: "2-digit", month: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+    }).format(date);
+    const result = run.conclusion === "success" ? "✅ завершён успешно" :
+      "⚠️ результат: " + esc(run.conclusion || "неизвестен");
+    return "Последний завершённый запуск GitHub: " + esc(stamp) + " МСК\n" + result;
+  } catch {
+    return null; // при недоступности GitHub показываем сохранённый отчёт
+  }
+}
+
 async function statsText(env, catalog) {
-  const subs = await listSubscribers(env);
+  const [subs, report, latestRun] = await Promise.all([
+    listSubscribers(env), env.BOT_KV.get("report", "json"), latestMoodleRunText(),
+  ]);
   const all = Object.values(subs);
   const lines = catalog.groups.map((g) => {
     const mine = all.filter((s) => s.group === g.key);
@@ -954,16 +986,16 @@ async function statsText(env, catalog) {
     return `• <b>${esc(g.title)}</b>: ${mine.length}` +
       (noFiles ? `, без файлов: ${noFiles}` : "");
   });
-  const report = await env.BOT_KV.get("report", "json");
-  let run = "Отчётов о запусках ещё нет.";
+  let run = "Сохранённых отчётов о проверках ещё нет.";
   if (report) {
     const errs = Object.entries(report.group_errors || {}).map(([k, e]) => `${k}: ${e}`);
     if (report.sync_error) errs.push(`синхронизация: ${report.sync_error}`);
     if (report.push_error) errs.push(`отправка в Worker: ${report.push_error}`);
-    run = `Последняя проверка Moodle: ${esc(report.time)}\n` +
-      (errs.length ? "⚠️ " + errs.map(esc).join("\n⚠️ ") : "✅ без ошибок");
+    run = `Последний сохранённый отчёт Moodle: ${esc(report.time)}\n` +
+      (errs.length ? "⚠️ " + errs.map(esc).join("\n⚠️ ") : "✅ в отчёте нет ошибок");
   }
-  return `📊 <b>Подписчики</b>: ${all.length}\n` + lines.join("\n") + "\n\n" + run;
+  return `📊 <b>Подписчики</b>: ${all.length}\n` + lines.join("\n") + "\n\n" +
+    (latestRun || "Актуальное время запуска GitHub недоступно.") + "\n\n" + run;
 }
 
 async function broadcastCommand(env, catalog, chatId, text) {
