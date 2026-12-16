@@ -89,7 +89,9 @@ export function scheduleDays(snapshot, key, subgroup, statistics, electives, now
       ...lesson, room: lesson.room.replace(/^[A-E]-/i, ""),
     });
   }
-  const first = snapshot?.from && snapshot.from > start ? snapshot.from : start;
+  const monday = new Date(start + "T00:00:00Z");
+  monday.setUTCDate(monday.getUTCDate() - (monday.getUTCDay() + 6) % 7);
+  const first = monday.toISOString().slice(0, 10);
   const last = snapshot?.through || first;
   const count = Math.max(0, Math.round((Date.parse(last) - Date.parse(first)) / 86400000) + 1);
   return Array.from({ length: count }, (_, i) => {
@@ -105,10 +107,25 @@ export function scheduleDays(snapshot, key, subgroup, statistics, electives, now
   });
 }
 
+export function academicWeek(iso) {
+  const date = new Date(iso + "T00:00:00Z");
+  const year = date.getUTCMonth() >= 8 ? date.getUTCFullYear() : date.getUTCFullYear() - 1;
+  const sep = new Date(Date.UTC(year, 8, 1));
+  sep.setUTCDate(sep.getUTCDate() - (sep.getUTCDay() + 6) % 7);
+  return Math.floor((date - sep) / 604800000) + 1;
+}
+
 export function schedulePage(snapshot, key, subgroup, statistics, electives, offset, escape, now = new Date()) {
   const days = scheduleDays(snapshot, key, subgroup, statistics, electives, now);
   const coverage = snapshot?.groups?.[key];
+  const last = Math.max(0, Math.ceil(days.length / 7) - 1);
+  const week = Math.max(0, Math.min(last, offset));
+  const selected = days.slice(week * 7, week * 7 + 7);
+  const nav = [];
+  if (week > 0) nav.push({ text: "‹ Неделя", callback_data: `classes:week:${key}:${week - 1}` });
+  if (week < last) nav.push({ text: "Неделя ›", callback_data: `classes:week:${key}:${week + 1}` });
   const keyboard = { inline_keyboard: [
+    ...(nav.length ? [nav] : []),
     subgroup === undefined ? subgroupKeyboard(key).inline_keyboard[0] :
       [{ text: "Подгруппа английского", callback_data: `classes:settings:${key}` }],
     ...(coverage?.some(lesson => lesson.statistics) ?
@@ -118,10 +135,10 @@ export function schedulePage(snapshot, key, subgroup, statistics, electives, off
       [[{ text: ELECTIVES_LABEL, callback_data: `electives:open:${key}` }]] : []),
   ] };
 
-  const heading = `<b>${SCHEDULE_GROUPS[key].toUpperCase()} · Расписание</b>`;
+  const heading = `<b>${SCHEDULE_GROUPS[key].toUpperCase()} · ${selected.length ? `Неделя ${academicWeek(selected[0].date)} · ${selected[0].date.split("-").reverse().join(".")}–${selected.at(-1).date.split("-").reverse().join(".")}` : "Расписание"}</b>`;
   if (!snapshot?.hasElectiveCycles) return { text: heading + "\n\nРасписание ещё не загружено. Попробуйте позже.", keyboard };
-  const visible = days.filter(day => day.available && day.lessons.length);
-  if (!visible.length) return { text: heading + "\n\nПредстоящих занятий в официальной выгрузке нет.", keyboard };
+  const visible = selected.filter(day => day.available && day.lessons.length);
+  if (!visible.length) return { text: heading + "\n\nНа этой неделе нет занятий в доступной выгрузке.", keyboard };
   const pages = [];
   let page = heading;
   for (const day of visible) {
