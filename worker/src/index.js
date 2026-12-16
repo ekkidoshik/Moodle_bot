@@ -1476,7 +1476,7 @@ async function handleCallback(cq, catalog, env) {
     return replaceMessage(replacement);
   }
 
-  const classes = data.match(/^classes:(pick|settings|day|math|math-settings):([a-z0-9_]+)(?::([0-6]))?$/);
+  const classes = data.match(/^classes:(pick|settings|day|week|math|math-settings):([a-z0-9_]+)(?::(\d{1,3}))?$/);
   if (classes) {
     const [, action, key, value] = classes;
     if (msg.chat.type !== "private" || sub?.g !== key || !Object.hasOwn(SCHEDULE_GROUPS, key)) {
@@ -1492,9 +1492,9 @@ async function handleCallback(cq, catalog, env) {
         reply_markup: { inline_keyboard: statisticsKeyboard(key) },
       });
     }
-    if (action === "day" && value !== undefined) {
+    if (["day", "week"].includes(action) && value !== undefined) {
       await answer();
-      return replaceMessage(showSchedule(env, chatId, sub, Number(value)));
+      return replaceMessage(showSchedule(env, chatId, sub, action === "week" ? Number(value) : 0));
     }
     if (!["pick", "math"].includes(action) || !["0", "1", "2"].includes(value)) return answer();
     const choice = Number(value);
