@@ -737,6 +737,7 @@ def refresh_class_schedule(state, cookie, now=None):
     cipher = schedule_session_cipher(cookie, BOT_SYNC_SECRET)
     encrypted = state.get(session_key)
     active_cookie = cookie
+    stage = "CACS: получение расписания"
     if isinstance(encrypted, str):
         try:
             active_cookie = cipher.decrypt(encrypted.encode()).decode()
@@ -759,6 +760,7 @@ def refresh_class_schedule(state, cookie, now=None):
         if renewed_cookie != active_cookie:
             state[session_key] = cipher.encrypt(renewed_cookie.encode()).decode()
             log.info("Сессия ЭФ МГУ: получен и зашифрован новый cookie")
+        stage = "Worker: сохранение расписания"
         response = requests.put(
             RELAY_URL + "/api/class-schedule", data=encode_snapshot(snapshot), timeout=15,
             headers={"Authorization": f"Bearer {BOT_SYNC_SECRET}", "Content-Type": "application/json"},
@@ -770,8 +772,20 @@ def refresh_class_schedule(state, cookie, now=None):
         state["class_schedule_retry_after"] = (time.time() if now is None else now) + exc.delay
         log.warning("Расписание: %s. Следующая попытка не раньше чем через %d мин.",
                     exc, int((exc.delay + 59) // 60))
-    except requests.RequestException:
-        log.warning("Расписание: ошибка HTTP или подключения к CACS/Worker")
+    except requests.RequestException as exc:
+        response = exc.response
+        status = response.status_code if response is not None else None
+        log.warning("Расписание: %s — %s, HTTP %s", stage, type(exc).__name__, status)
+        if status is None or status in (408, 425, 429) or status >= 500:
+            delay = 600
+            if status == 429:
+                delay = 3600
+                retry_after = response.headers.get("Retry-After", "")
+                if retry_after.isdigit():
+                    delay = max(delay, int(retry_after))
+            state.pop("class_schedule_hour", None)
+            state["class_schedule_retry_after"] = (time.time() if now is None else now) + delay
+            log.info("Расписание: повторная попытка не раньше чем через %d мин.", (delay + 59) // 60)
     except ValueError as exc:
         log.warning("Расписание: %s", exc)
     else:
