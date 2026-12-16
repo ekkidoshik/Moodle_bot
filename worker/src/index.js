@@ -1190,7 +1190,7 @@ function askSubgroup(env, chatId, key) {
     { reply_markup: subgroupKeyboard(key) });
 }
 
-async function showSchedule(env, chatId, sub, offset = 0, selections) {
+async function showSchedule(env, chatId, sub, offset = null, selections) {
   const [snapshot, saved] = await Promise.all([
     env.BOT_KV.get(SCHEDULE_KEY, "json"),
     selections ?? env.BOT_KV.get(`class-electives:${chatId}`, "json"),
@@ -1471,12 +1471,12 @@ async function handleCallback(cq, catalog, env) {
       await env.BOT_KV.put(storage, JSON.stringify(next));
     }
     await answer("Сохранено");
-    const replacement = value === undefined ? showSchedule(env, chatId, sub, 0, next) :
+    const replacement = value === undefined ? showSchedule(env, chatId, sub, null, next) :
       showElectives(env, chatId, key, Number(value), next);
     return replaceMessage(replacement);
   }
 
-  const classes = data.match(/^classes:(pick|settings|day|week|math|math-settings):([a-z0-9_]+)(?::(\d{1,3}))?$/);
+  const classes = data.match(/^classes:(pick|settings|day|week|date|today|math|math-settings):([a-z0-9_]+)(?::(\d{4}-\d{2}-\d{2}|\d{1,3}))?$/);
   if (classes) {
     const [, action, key, value] = classes;
     if (msg.chat.type !== "private" || sub?.g !== key || !Object.hasOwn(SCHEDULE_GROUPS, key)) {
@@ -1492,9 +1492,9 @@ async function handleCallback(cq, catalog, env) {
         reply_markup: { inline_keyboard: statisticsKeyboard(key) },
       });
     }
-    if (["day", "week"].includes(action) && value !== undefined) {
+    if (action === "today" || (["day", "week", "date"].includes(action) && value !== undefined)) {
       await answer();
-      return replaceMessage(showSchedule(env, chatId, sub, action === "week" ? Number(value) : 0));
+      return replaceMessage(showSchedule(env, chatId, sub, action === "date" ? value : action === "week" ? Number(value) * 7 : action === "day" ? Number(value) : null));
     }
     if (!["pick", "math"].includes(action) || !["0", "1", "2"].includes(value)) return answer();
     const choice = Number(value);
