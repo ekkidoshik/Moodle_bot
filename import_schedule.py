@@ -22,6 +22,11 @@ COLUMNS = {"Дата", "Время", "Аудитория", "Цикл", "Дисц
 ELECTIVE_CYCLE = re.compile(r"^(?:факультатив|фак-вы|дисц(?:иплины)?\.?\s+по\s+выб|дисциплины\s+\d+\s+кредит)")
 
 
+def statistics_codes(english):
+    prefix, number = english.replace("(ая)", "(матст)").rsplit("-", 1)
+    return f"{prefix}-{number}", f"{prefix}-п/пан"
+
+
 def csv_rows(paths):
     for path in paths:
         with path.open(encoding="utf-8-sig", newline="") as stream:
@@ -40,8 +45,7 @@ def build_snapshot(rows, start, end, *, require_all_groups=True):
     all_codes = set().union(*(codes for _, codes in rows))
     statistics = {}
     for key, (_, english) in GROUPS.items():
-        prefix, number = english.replace("(ая)", "(матст)").rsplit("-", 1)
-        own, half = f"{prefix}-{number}", f"{prefix}-п/пан"
+        own, half = statistics_codes(english)
         if own in all_codes:
             statistics[key] = (own, half)
     for row, codes in rows:

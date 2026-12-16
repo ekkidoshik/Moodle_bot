@@ -9,14 +9,15 @@ from time import monotonic, sleep, time
 
 import requests
 
-from import_schedule import build_snapshot
+from import_schedule import GROUPS, build_snapshot, statistics_codes
 
 
 ORIGIN = "https://my.econ.msu.ru"
 SCHEDULE_URL = ORIGIN + "/cacs"
 GRID_URL = ORIGIN + "/Teacher/GetData"
 PAGE_SIZE = 100
-MAX_PAGES = 60
+# Leave room below the observed limit of 20 table requests.
+MAX_GRID_REQUESTS = 18
 PAGE_INTERVAL = 1.5
 DEFAULT_COOLDOWN = 3600
 MONTHS = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
@@ -29,6 +30,10 @@ FIELDS = {
     "Преподаватели": "prs",
     "Группы": "AcademicGroups",
 }
+GROUP_FILTERS = tuple(dict.fromkeys(
+    code for group, english in GROUPS.values()
+    for code in (group, english, *statistics_codes(english))
+))
 
 
 class ScheduleHeader(HTMLParser):
@@ -102,49 +107,64 @@ def fetch_snapshot(cookie):
         page = session.get(SCHEDULE_URL, allow_redirects=False, timeout=10)
         check_response(page, "открытие расписания")
         start, end = schedule_period(page.text)
-        records = []
-        seen = set()
-        total = None
-        for number in range(1, MAX_PAGES + 1):
-            sleep(PAGE_INTERVAL)
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                raise ValueError("CACS не вернул все страницы за отведённое время")
-            response = session.post(
-                GRID_URL, data={"page": number, "limit": PAGE_SIZE},
-                headers={"X-Requested-With": "XMLHttpRequest", "Accept": "application/json"},
-                allow_redirects=False, timeout=min(remaining, 10),
-            )
-            check_response(response, f"страница таблицы {number}")
-            try:
-                payload = response.json()
-            except ValueError:
-                raise ValueError("Вместо JSON таблицы CACS вернул другую страницу") from None
-            if not isinstance(payload, dict) or not isinstance(payload.get("records"), list):
-                raise ValueError("Изменился формат ответа таблицы CACS")
-            page_total = payload.get("total")
-            if type(page_total) is not int or page_total < 1:
-                raise ValueError("CACS не подтвердил количество занятий")
-            if total is None:
-                total = page_total
-            if page_total != total:
-                raise ValueError("Расписание CACS изменилось во время чтения страниц")
-            for row in payload["records"]:
-                if not isinstance(row, dict) or not all(field in row for field in FIELDS.values()):
-                    raise ValueError("В строке CACS отсутствуют поля расписания")
-                uid = row.get("UID")
-                if uid is None or str(uid) in seen:
-                    raise ValueError("CACS вернул строки без идентификаторов или повторил страницу")
-                seen.add(str(uid))
-                records.append({label: str(row[field] or "") for label, field in FIELDS.items()})
-            if len(records) == total:
-                snapshot = build_snapshot(records, start, end, require_all_groups=False)
-                if not any(snapshot["groups"].values()):
-                    raise ValueError("В текущем расписании CACS нет ни одной пары для групп бота")
-                return snapshot
-            if len(records) > total or not payload["records"]:
-                raise ValueError("CACS вернул неполный набор строк расписания")
-        raise ValueError("Не удалось прочитать все страницы таблицы CACS")
+        budget = iter(range(MAX_GRID_REQUESTS))
+        records = [row for code in GROUP_FILTERS for row in fetch_group_rows(session, code, deadline, budget)]
+    snapshot = build_snapshot(records, start, end, require_all_groups=False)
+    if not any(snapshot["groups"].values()):
+        raise ValueError("В текущем расписании CACS нет ни одной пары для групп бота")
+    return snapshot
+
+
+def fetch_group_rows(session, code, deadline, budget):
+    seen = set()
+    total = None
+    number = 1
+    while True:
+        if next(budget, None) is None:
+            raise ValueError("Достигнут предел запросов таблицы CACS за одну проверку")
+        sleep(PAGE_INTERVAL)
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise ValueError("CACS не вернул все страницы за отведённое время")
+        response = session.post(
+            GRID_URL, data={"page": number, "limit": PAGE_SIZE, "AcademicGroups": code},
+            headers={"X-Requested-With": "XMLHttpRequest", "Accept": "application/json"},
+            allow_redirects=False, timeout=min(remaining, 10),
+        )
+        check_response(response, f"фильтр {code}, страница {number}")
+        try:
+            payload = response.json()
+        except ValueError:
+            raise ValueError("Вместо JSON таблицы CACS вернул другую страницу") from None
+        if not isinstance(payload, dict):
+            raise ValueError("Изменился формат ответа таблицы CACS")
+        page_rows = payload.get("records")
+        page_total = payload.get("total")
+        if type(page_total) is not int or page_total < 0:
+            raise ValueError("CACS не подтвердил количество занятий")
+        if page_rows is None and page_total == 0:
+            page_rows = []
+        if not isinstance(page_rows, list):
+            raise ValueError("Изменился формат ответа таблицы CACS")
+        if total is None:
+            total = page_total
+        if page_total != total:
+            raise ValueError("Расписание CACS изменилось во время чтения страниц")
+        for row in page_rows:
+            if not isinstance(row, dict) or not all(field in row for field in FIELDS.values()):
+                raise ValueError("В строке CACS отсутствуют поля расписания")
+            if code.casefold() not in str(row["AcademicGroups"] or "").casefold():
+                raise ValueError(f"CACS не применил фильтр по группе {code}")
+            uid = row.get("UID")
+            if uid is None or str(uid) in seen:
+                raise ValueError("CACS вернул строки без идентификаторов или повторил страницу")
+            seen.add(str(uid))
+            yield {label: str(row[field] or "") for label, field in FIELDS.items()}
+        if len(seen) == total:
+            return
+        if len(seen) > total or not page_rows:
+            raise ValueError("CACS вернул неполный набор строк расписания")
+        number += 1
 
 
 if __name__ == "__main__":
