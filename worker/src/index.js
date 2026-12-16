@@ -26,6 +26,12 @@
 // (дублируется в metadata, чтобы список подписчиков читался одним list без get).
 // Секреты Worker: TELEGRAM_BOT_TOKEN, BOT_SYNC_SECRET (его SHA-256 — secret_token webhook).
 
+import {
+  ELECTIVES_LABEL, SCHEDULE_GROUPS, SCHEDULE_KEY, electiveEditor, electiveOptions, scheduleDays, schedulePage,
+  statisticsKeyboard, subgroupKeyboard,
+} from "./schedule.js";
+
+const BTN_SCHEDULE = "📅 Расписание";
 const BTN_COURSES = "📚 Мои курсы";
 const BTN_DEADLINES = "⏰ Дедлайны";
 const BTN_SAVED = "⭐ Избранное";
@@ -63,7 +69,7 @@ export default {
     ORIGIN = url.origin;
 
     if ((request.method === "GET" && url.pathname.startsWith("/mini-api/")) ||
-        (request.method === "POST" && ["/mini-api/group", "/mini-api/support", "/mini-api/favorites", "/mini-api/file"].includes(url.pathname)) ||
+        (request.method === "POST" && ["/mini-api/group", "/mini-api/support", "/mini-api/favorites", "/mini-api/file", "/mini-api/schedule"].includes(url.pathname)) ||
         (request.method === "DELETE" && url.pathname === "/mini-api/favorites")) {
       return miniAppData(request, url, env);
     }
@@ -135,6 +141,25 @@ export default {
       }
       if (request.method === "GET" && url.pathname === "/api/main-keyboard") {
         return json(mainKeyboard());
+      }
+      if (request.method === "PUT" && url.pathname === "/api/class-schedule") {
+        const value = await request.text();
+        if (new TextEncoder().encode(value).length > 1024 * 1024) {
+          return new Response("Schedule exceeds 1 MiB", { status: 413 });
+        }
+        let snapshot;
+        try {
+          snapshot = JSON.parse(value);
+        } catch {
+          return new Response("Invalid JSON", { status: 400 });
+        }
+        if (snapshot?.hasElectiveCycles !== true || !snapshot.from || !snapshot.through ||
+            !Object.keys(SCHEDULE_GROUPS).every(key => Array.isArray(snapshot.groups?.[key]))) {
+          return new Response("Invalid schedule snapshot", { status: 400 });
+        }
+        const changed = await env.BOT_KV.get(SCHEDULE_KEY) !== value;
+        if (changed) await env.BOT_KV.put(SCHEDULE_KEY, value);
+        return json({ ok: true, changed });
       }
       if (request.method === "GET" && url.pathname === "/api/subscribers") {
         const since = url.searchParams ? url.searchParams.get("since") : null;
@@ -289,6 +314,10 @@ async function miniAppData(request, url, env) {
   const [catalog, previous] = await Promise.all([getCatalog(env), getSub(env, chatId)]);
   if (!catalog) return respond({ error: "Каталог Moodle ещё загружается." }, 503);
   const body = request.method === "POST" ? await request.json().catch(() => null) : null;
+  if (route === "schedule") {
+    if (!catalog.groups.some(group => group.key === previous?.g)) return respond({ error: "Сначала выберите группу." }, 403);
+    return miniAppSchedule(env, chatId, previous, body, request.method === "POST", respond);
+  }
   if (route === "support" && request.method === "POST") {
     if (body?.uploadAccess === true) {
       const prompt = await requestStudentFile(env, chatId);
@@ -325,7 +354,7 @@ async function miniAppData(request, url, env) {
       return respond({ error: "Выберите группу из списка." }, 400);
     }
     if (previous?.g !== body.group) {
-      sub = { ...previous, g: body.group, m: [] };
+      sub = { ...previous, g: body.group, m: [], a: undefined, ms: undefined };
       await putSub(env, chatId, sub);
     }
   }
@@ -364,6 +393,46 @@ async function miniAppData(request, url, env) {
   });
 }
 
+async function miniAppSchedule(env, chatId, sub, body, updating, respond) {
+  const key = sub.g;
+  if (!Object.hasOwn(SCHEDULE_GROUPS, key)) return respond({ error: "Расписание для вашей группы пока недоступно." }, 404);
+  const storage = `class-electives:${chatId}`;
+  const [snapshot, saved] = await Promise.all([
+    env.BOT_KV.get(SCHEDULE_KEY, "json"),
+    env.BOT_KV.get(storage, "json"),
+  ]);
+  const ready = snapshot?.hasElectiveCycles === true;
+  const allLessons = ready ? snapshot.groups?.[key] || [] : [];
+  const options = electiveOptions(allLessons);
+  const availableIds = new Set(options.map(({ id }) => id));
+  const hasStatistics = allLessons.some(lesson => lesson.statistics);
+  let english = sub.a;
+  let statistics = sub.ms;
+  let selected = new Set(saved?.[key] || []);
+  if (updating) {
+    if (body?.group !== key) return respond({ error: "Группа изменилась. Откройте расписание заново." }, 409);
+    if (![0, 1, 2].includes(body.english) ||
+        (hasStatistics && ![0, 1, 2].includes(body.statistics)) ||
+        !Array.isArray(body.electives) || body.electives.length > options.length ||
+        body.electives.some(id => !availableIds.has(id))) {
+      return respond({ error: "Варианты расписания обновились. Откройте настройки заново." }, 400);
+    }
+    english = body.english;
+    if (hasStatistics) statistics = body.statistics;
+    const ids = [...new Set([...selected].filter(id => !availableIds.has(id)).concat(body.electives))].sort();
+    if (ids.length !== selected.size || ids.some(id => !selected.has(id))) {
+      await env.BOT_KV.put(storage, JSON.stringify({ ...saved, [key]: ids }));
+    }
+    selected = new Set(ids);
+    if (sub.a !== english || sub.ms !== statistics) await putSub(env, chatId, { ...sub, a: english, ms: statistics });
+  }
+  return respond({
+    group: key, ready, hasStatistics, english: english ?? 0, statistics: statistics ?? 0,
+    electives: options.map(option => ({ ...option, selected: selected.has(option.id) })),
+    days: ready ? scheduleDays(snapshot, key, english, statistics, selected) : [],
+  });
+}
+
 async function getCatalog(env) {
   return await env.BOT_KV.get("catalog", "json");
 }
@@ -379,6 +448,8 @@ async function putSub(env, chatId, sub) {
   if (Array.isArray(sub.r)) value.r = [...new Set(sub.r)].sort((a, b) => b - a);
   if (typeof sub.f === "boolean") value.f = sub.f;
   if (sub.s) value.s = true;
+  if ([0, 1, 2].includes(sub.a)) value.a = sub.a;
+  if ([0, 1, 2].includes(sub.ms)) value.ms = sub.ms;
   await env.BOT_KV.put(`sub:${chatId}`, JSON.stringify(value), { metadata: value });
   await touchSubs(env);
 }
@@ -465,7 +536,7 @@ function mainKeyboard() {
     keyboard: [
       [{ text: BTN_COURSES }, { text: BTN_DEADLINES }],
       [{ text: BTN_SETTINGS }, { text: BTN_SAVED }],
-      [{ text: BTN_SUPPORT }],
+      [{ text: BTN_SCHEDULE }, { text: BTN_SUPPORT }],
     ],
     resize_keyboard: true,
     is_persistent: true,
@@ -793,6 +864,10 @@ function settingsKeyboard(sub) {
   return {
     inline_keyboard: [
       [{ text: "Сменить группу", callback_data: "choose_group" }],
+      ...(Object.hasOwn(SCHEDULE_GROUPS, sub.g) ? [
+        [{ text: "Подгруппа английского", callback_data: `classes:settings:${sub.g}` }],
+        [{ text: ELECTIVES_LABEL, callback_data: `electives:open:${sub.g}` }],
+      ] : []),
       [btn(REMINDER_OPTIONS[0]), btn(REMINDER_OPTIONS[1])],
       [btn(REMINDER_OPTIONS[2]), btn(REMINDER_OPTIONS[3])],
       [{ text: `📎 Файлы в чат: ${sub.f === false ? "выкл" : "вкл"}`, callback_data: "f" }],
@@ -1081,8 +1156,9 @@ async function handleUpdate(update, env, origin) {
 async function subscribe(env, chatId, key, catalog, sub) {
   // у другой группы другие курсы — отключённые сбрасываем
   const muted = sub && sub.g === key ? sub.m : [];
-  await putSub(env, chatId, { ...(sub || {}), g: key, m: muted });
-  return send(env, chatId,
+  const choice = sub?.g === key ? sub.a : undefined;
+  await putSub(env, chatId, { ...sub, g: key, m: muted, a: choice, ms: sub?.g === key ? sub.ms : undefined });
+  const sent = await send(env, chatId,
     `✅ Группа <b>${esc(groupTitle(catalog, key))}</b> выбрана.\n` +
     "Буду присылать новые и обновлённые файлы из её курсов и напоминать о дедлайнах за сутки и за 3 часа.\n\n" +
     `${BTN_COURSES} — список курсов, ненужные можно отключить.\n` +
@@ -1090,6 +1166,39 @@ async function subscribe(env, chatId, key, catalog, sub) {
     "🔎 Чтобы найти материал, просто напишите слово, например «лекция 5».\n" +
     "Сменить группу можно в настройках. /stop — отписаться.",
     { reply_markup: mainKeyboard() });
+  if (sent.ok && choice === undefined && Object.hasOwn(SCHEDULE_GROUPS, key)) {
+    await askSubgroup(env, chatId, key);
+  }
+  return sent;
+}
+
+function askSubgroup(env, chatId, key) {
+  return send(env, chatId,
+    "Выберите свою подгруппу по английскому. Если пропустите выбор, расписание покажет обе подгруппы.",
+    { reply_markup: subgroupKeyboard(key) });
+}
+
+async function showSchedule(env, chatId, sub, offset = 0, selections) {
+  const [snapshot, saved] = await Promise.all([
+    env.BOT_KV.get(SCHEDULE_KEY, "json"),
+    selections ?? env.BOT_KV.get(`class-electives:${chatId}`, "json"),
+  ]);
+  const electives = new Set(saved?.[sub.g] || []);
+  const page = schedulePage(snapshot, sub.g, sub.a, sub.ms, electives, offset, esc);
+  for (const text of page.previous || []) {
+    const sent = await send(env, chatId, text);
+    if (!sent.ok) return sent;
+  }
+  return send(env, chatId, page.text, { reply_markup: page.keyboard });
+}
+
+async function showElectives(env, chatId, key, page = 0, selections) {
+  const [snapshot, saved] = await Promise.all([
+    env.BOT_KV.get(SCHEDULE_KEY, "json"),
+    selections ?? env.BOT_KV.get(`class-electives:${chatId}`, "json"),
+  ]);
+  const editor = electiveEditor(snapshot, key, new Set(saved?.[key] || []), page, esc);
+  return send(env, chatId, editor.text, editor.markup ? { reply_markup: editor.markup } : {});
 }
 
 async function handleMessage(msg, catalog, env, origin) {
@@ -1128,7 +1237,7 @@ async function handleMessage(msg, catalog, env, origin) {
     if (command === "/upload") return send(env, chatId, "Пришлите документ, затем выберите группы для рассылки. К файлу можно добавить подпись.");
     if (command === "/refresh_keyboard") {
       return broadcastToSubscribers(env, catalog, chatId, null,
-        "Меню бота обновилось. Теперь в нём есть кнопка «Поддержка».",
+        "Меню бота обновилось. В нём есть кнопка «Расписание».",
         { reply_markup: mainKeyboard(), disable_notification: true });
     }
     if (command === "/support_setup") return setupSupportWebhook(env, chatId, origin);
@@ -1154,6 +1263,12 @@ async function handleMessage(msg, catalog, env, origin) {
   const current = sub && catalog.groups.some((g) => g.key === sub.g) ? sub.g : null;
   const muted = current ? sub.m || [] : [];
   let m;
+
+  if (msg.chat.type === "private" && (command === "/schedule" || text === BTN_SCHEDULE)) {
+    if (!current) return send(env, chatId, "Сначала выберите группу через /start.");
+    if (!Object.hasOwn(SCHEDULE_GROUPS, current)) return send(env, chatId, "Расписание для вашей группы пока недоступно.");
+    return showSchedule(env, chatId, sub);
+  }
 
   if (command === "/start") {
     if (!current) {
@@ -1207,6 +1322,7 @@ async function handleMessage(msg, catalog, env, origin) {
     if (sub) {
       await env.BOT_KV.delete(`sub:${chatId}`);
       await env.BOT_KV.delete(`done:${chatId}`);
+      await env.BOT_KV.delete(`class-electives:${chatId}`);
       await touchSubs(env);
       return send(env, chatId, "Вы отписаны от уведомлений. /start — подписаться снова.",
         { reply_markup: { remove_keyboard: true } });
@@ -1300,6 +1416,82 @@ async function handleCallback(cq, catalog, env) {
     }
     return sent;
   };
+
+  const electives = data.match(/^electives:(open|toggle|save):([a-z0-9_]+)(?::([^:]+))?$/);
+  if (electives) {
+    const [, action, key, value] = electives;
+    if (msg.chat.type !== "private" || sub?.g !== key || !Object.hasOwn(SCHEDULE_GROUPS, key)) {
+      return answer("Откройте настройки своей группы заново.");
+    }
+    if (action === "open") {
+      await answer();
+      return showElectives(env, chatId, key);
+    }
+    const prefix = `electives:toggle:${key}:`;
+    const markup = msg.reply_markup?.inline_keyboard || [];
+    const visible = markup.flat().filter(button => button.callback_data?.startsWith(prefix));
+    if (!visible.length) return answer("Откройте список дисциплин заново.");
+    if (action === "toggle") {
+      const option = visible.find(button => button.callback_data === data);
+      if (!option) return answer("Откройте список дисциплин заново.");
+      const revised = { ...option, text: option.text.startsWith("✅ ") ?
+        "▫️ " + option.text.slice("✅ ".length) : "✅ " + option.text.slice("▫️ ".length) };
+      await answer();
+      return tg(env, "editMessageReplyMarkup", {
+        chat_id: chatId, message_id: msg.message_id,
+        reply_markup: { inline_keyboard: markup.map(row => row.map(button => button === option ? revised : button)) },
+      });
+    }
+    if (value !== undefined && !/^\d{1,4}$/.test(value)) return answer();
+    const storage = `class-electives:${chatId}`;
+    const saved = (await env.BOT_KV.get(storage, "json")) || {};
+    const previous = saved[key] || [];
+    const selected = new Set(previous);
+    for (const button of visible) {
+      const id = button.callback_data.slice(prefix.length);
+      if (!/^[a-f0-9]{16}$/.test(id)) continue;
+      if (button.text.startsWith("✅ ")) selected.add(id);
+      else selected.delete(id);
+    }
+    const ids = [...selected].sort();
+    const next = { ...saved, [key]: ids };
+    if (ids.length !== previous.length || ids.some((id, i) => id !== previous[i])) {
+      await env.BOT_KV.put(storage, JSON.stringify(next));
+    }
+    await answer("Сохранено");
+    const replacement = value === undefined ? showSchedule(env, chatId, sub, 0, next) :
+      showElectives(env, chatId, key, Number(value), next);
+    return replaceMessage(replacement);
+  }
+
+  const classes = data.match(/^classes:(pick|settings|day|math|math-settings):([a-z0-9_]+)(?::([0-6]))?$/);
+  if (classes) {
+    const [, action, key, value] = classes;
+    if (msg.chat.type !== "private" || sub?.g !== key || !Object.hasOwn(SCHEDULE_GROUPS, key)) {
+      return answer("Откройте расписание своей группы заново.");
+    }
+    if (action === "settings") {
+      await answer();
+      return askSubgroup(env, chatId, key);
+    }
+    if (action === "math-settings") {
+      await answer();
+      return send(env, chatId, "Выберите группу по математической статистике.", {
+        reply_markup: { inline_keyboard: statisticsKeyboard(key) },
+      });
+    }
+    if (action === "day" && value !== undefined) {
+      await answer();
+      return replaceMessage(showSchedule(env, chatId, sub, Number(value)));
+    }
+    if (!["pick", "math"].includes(action) || !["0", "1", "2"].includes(value)) return answer();
+    const choice = Number(value);
+    const preference = action === "math" ? "ms" : "a";
+    await answer();
+    const next = { ...sub, [preference]: choice };
+    if (sub[preference] !== choice) await putSub(env, chatId, next);
+    return replaceMessage(showSchedule(env, chatId, next));
+  }
 
   const fileAction = data.match(/^(files|file):(\d+):(\d+):(\d+)(?::(\d+))?$/);
   if (fileAction) {

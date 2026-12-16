@@ -1,0 +1,139 @@
+"""Read the authenticated CACS table and normalize its rows for the bot."""
+
+from datetime import date
+from html.parser import HTMLParser
+import os
+import re
+from time import monotonic
+
+import requests
+
+from import_schedule import build_snapshot
+
+
+ORIGIN = "https://my.econ.msu.ru"
+SCHEDULE_URL = ORIGIN + "/cacs"
+GRID_URL = ORIGIN + "/Teacher/GetData"
+PAGE_SIZE = 100
+MAX_PAGES = 60
+MONTHS = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
+FIELDS = {
+    "Дата": "datestr",
+    "Время": "pstart",
+    "Сектор": "SectorName",
+    "Аудитория": "A2",
+    "Цикл": "C2",
+    "Дисциплина": "D2",
+    "Преподаватели": "prs",
+    "Группы": "AcademicGroups",
+}
+
+
+class ScheduleHeader(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.in_text = True
+        self.text = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"script", "style"}:
+            self.in_text = False
+
+    def handle_endtag(self, tag):
+        if tag in {"script", "style"}:
+            self.in_text = True
+
+    def handle_data(self, data):
+        if self.in_text:
+            self.text.append(data)
+
+
+def schedule_period(html):
+    parser = ScheduleHeader()
+    parser.feed(html)
+    dates = re.search(
+        r"Расписание\s+с\s+(\d{1,2})\s+([а-я]+)\s+(\d{4})\s+по\s+(\d{1,2})\s+([а-я]+)\s+(\d{4})",
+        " ".join(" ".join(parser.text).split()),
+        re.IGNORECASE,
+    )
+    if not dates:
+        raise ValueError("CACS не указал период текущего расписания")
+    d1, m1, y1, d2, m2, y2 = dates.groups()
+    start = date(int(y1), MONTHS.index(m1.lower()) + 1, int(d1))
+    end = date(int(y2), MONTHS.index(m2.lower()) + 1, int(d2))
+    if end < start:
+        raise ValueError("Некорректный период расписания CACS")
+    return start, end
+
+
+def check_response(response):
+    if response.is_redirect or response.status_code in {401, 403}:
+        raise ValueError("CACS требует действующую авторизованную сессию")
+    if not response.ok:
+        raise ValueError(f"CACS вернул HTTP {response.status_code}")
+
+
+def fetch_snapshot(cookie):
+    deadline = monotonic() + 75
+    with requests.Session() as session:
+        session.headers.update({"Cookie": cookie, "Referer": SCHEDULE_URL})
+        page = session.get(SCHEDULE_URL, allow_redirects=False, timeout=10)
+        check_response(page)
+        start, end = schedule_period(page.text)
+        records = []
+        seen = set()
+        total = None
+        for number in range(1, MAX_PAGES + 1):
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise ValueError("CACS не вернул все страницы за отведённое время")
+            response = session.post(
+                GRID_URL, data={"page": number, "limit": PAGE_SIZE},
+                headers={"X-Requested-With": "XMLHttpRequest", "Accept": "application/json"},
+                allow_redirects=False, timeout=min(remaining, 10),
+            )
+            check_response(response)
+            try:
+                payload = response.json()
+            except ValueError:
+                raise ValueError("Вместо JSON таблицы CACS вернул другую страницу") from None
+            if not isinstance(payload, dict) or not isinstance(payload.get("records"), list):
+                raise ValueError("Изменился формат ответа таблицы CACS")
+            page_total = payload.get("total")
+            if type(page_total) is not int or page_total < 1:
+                raise ValueError("CACS не подтвердил количество занятий")
+            if total is None:
+                total = page_total
+            if page_total != total:
+                raise ValueError("Расписание CACS изменилось во время чтения страниц")
+            for row in payload["records"]:
+                if not isinstance(row, dict) or not all(field in row for field in FIELDS.values()):
+                    raise ValueError("В строке CACS отсутствуют поля расписания")
+                uid = row.get("UID")
+                if uid is None or str(uid) in seen:
+                    raise ValueError("CACS вернул строки без идентификаторов или повторил страницу")
+                seen.add(str(uid))
+                records.append({label: str(row[field] or "") for label, field in FIELDS.items()})
+            if len(records) == total:
+                snapshot = build_snapshot(records, start, end, require_all_groups=False)
+                if not any(snapshot["groups"].values()):
+                    raise ValueError("В текущем расписании CACS нет ни одной пары для групп бота")
+                return snapshot
+            if len(records) > total or not payload["records"]:
+                raise ValueError("CACS вернул неполный набор строк расписания")
+        raise ValueError("Не удалось прочитать все страницы таблицы CACS")
+
+
+if __name__ == "__main__":
+    cookie = os.getenv("CACS_SESSION_COOKIE", "").strip()
+    if not cookie:
+        raise SystemExit("Задайте CACS_SESSION_COOKIE для проверки доступа.")
+    try:
+        snapshot = fetch_snapshot(cookie)
+    except requests.RequestException:
+        raise SystemExit("Ошибка подключения к CACS.") from None
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    print(f"CACS: {snapshot['from']} — {snapshot['through']}")
+    for key, rows in snapshot["groups"].items():
+        print(f"{key}: {len(rows)}")

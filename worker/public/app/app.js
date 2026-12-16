@@ -6,6 +6,8 @@ const settings = document.querySelector("#settings");
 const favorites = document.querySelector("#favorites");
 const dateFormat = new Intl.DateTimeFormat("ru-RU", { day: "numeric", month: "short", timeZone: "Europe/Moscow" });
 const timeFormat = new Intl.DateTimeFormat("ru-RU", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Moscow" });
+const weekdayFormat = new Intl.DateTimeFormat("ru-RU", { weekday: "short", timeZone: "UTC" });
+const fullDayFormat = new Intl.DateTimeFormat("ru-RU", { weekday: "long", day: "numeric", month: "long", timeZone: "UTC" });
 let overview;
 let navigation = 0;
 
@@ -261,14 +263,126 @@ function showSettings() {
     }
   });
   view.replaceChildren(heading(overview.group ? "Настройки" : "Выберите группу"),
-    element("p", "settings-intro", "Курсы, дедлайны и уведомления бота будут относиться к выбранной группе."),
-    form, button("Поддержка", "row secondary", () => switchTab("support")));
+    element("p", "settings-intro", "Курсы, расписание, дедлайны и уведомления относятся к выбранной группе."),
+    form, ...(overview.group ? [button("Настроить расписание", "row secondary", () => switchTab("schedule-settings"))] : []),
+    button("Поддержка", "row secondary", () => switchTab("support")));
 }
 
-function switchTab(tab) {
+function lessonCard(lesson) {
+  const variant = lesson.subgroup ? `Подгруппа ${lesson.subgroup}` :
+    lesson.statistics === 1 ? "Своя группа" : lesson.statistics === 2 ? "п/пан" : "";
+  const teacher = lesson.teacher || "Преподаватель не указан";
+  return element("article", "row lesson",
+    element("time", "date lesson-time", lesson.time),
+    element("div", "", element("strong", "", lesson.title),
+      element("span", "meta", `Аудитория: ${lesson.room || "не указана"}`),
+      element("span", "meta", teacher),
+      ...(variant ? [element("span", "lesson-variant", variant)] : [])));
+}
+
+function renderSchedule(data) {
+  const settingsButton = button("Настроить расписание", "link-button", () => switchTab("schedule-settings"));
+  const title = element("div", "section-head schedule-head", heading("Расписание"), settingsButton);
+  if (!data.ready) {
+    view.replaceChildren(title, notice("Расписание ещё не загружено. Попробуйте позже."));
+    return;
+  }
+  const week = element("div", "week-picker");
+  week.setAttribute("role", "group");
+  week.setAttribute("aria-label", "Выбрать день");
+  const content = element("div", "");
+  const selectDay = (index) => {
+    const day = data.days[index];
+    week.querySelectorAll("button").forEach((item, i) => item.setAttribute("aria-pressed", String(i === index)));
+    const title = element("h2", "schedule-day", fullDayFormat.format(new Date(day.date)));
+    const lessons = !day.available ? notice("На эту дату нет данных официальной выгрузки.") :
+      day.lessons.length ? element("div", "list", ...day.lessons.map(lessonCard)) : notice("Занятий нет.");
+    content.replaceChildren(title, lessons);
+  };
+  data.days.forEach((day, i) => {
+    const date = new Date(day.date);
+    const pick = button("", "day-picker", () => selectDay(i));
+    pick.replaceChildren(element("span", "", weekdayFormat.format(date)), element("strong", "", String(date.getUTCDate())));
+    pick.setAttribute("aria-label", fullDayFormat.format(date));
+    week.append(pick);
+  });
+  view.replaceChildren(title, week, content);
+  selectDay(0);
+}
+
+function renderScheduleSettings(data, version) {
+  const form = element("form", "settings-card schedule-settings");
+  const fields = element("fieldset", "schedule-fields");
+  const preference = (title, items, value) => {
+    const select = element("select", "group-select");
+    items.forEach((label, index) => {
+      const option = element("option", "", label);
+      option.value = String(index);
+      select.append(option);
+    });
+    select.value = String(value);
+    fields.append(element("label", "group-label", title, select));
+    return select;
+  };
+  const english = preference("Английский", ["Обе подгруппы", "Подгруппа 1", "Подгруппа 2"], data.english);
+  const statistics = data.hasStatistics ?
+    preference("Математическая статистика", ["Оба варианта", "Своя группа", "п/пан"], data.statistics) : null;
+  const electives = element("fieldset", "elective-fields",
+    element("legend", "", "Дисциплины по выбору"));
+  const choices = data.electives.map(({ id, title, selected }) => {
+    const input = element("input", "");
+    input.type = "checkbox";
+    input.checked = selected;
+    input.value = id;
+    electives.append(element("label", "elective-option", input, element("span", "", title)));
+    return input;
+  });
+  if (!choices.length) electives.append(element("p", "muted", data.ready ?
+    "Для вашей группы пока нет дисциплин по выбору." : "Список появится после обновления расписания."));
+  fields.append(electives);
+  const save = element("button", "primary more", "Сохранить");
+  save.type = "submit";
+  const status = element("p", "settings-status");
+  status.setAttribute("role", "status");
+  form.append(fields, save, status);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (save.disabled) return;
+    save.disabled = fields.disabled = true;
+    try {
+      const updated = await api("schedule", {}, {
+        group: data.group, english: Number(english.value), statistics: Number(statistics?.value ?? 0),
+        electives: choices.filter(input => input.checked).map(input => input.value),
+      });
+      if (version === navigation) switchTab("schedule", updated);
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      save.disabled = fields.disabled = false;
+    }
+  });
+  view.replaceChildren(button("К расписанию", "back", () => switchTab("schedule")),
+    heading("Настройки расписания"), form);
+}
+
+async function openSchedule(configuring, version, cached) {
+  view.replaceChildren(heading(configuring ? "Настройки расписания" : "Расписание"), notice("Загружаем расписание…"));
+  try {
+    const data = cached ?? await api("schedule");
+    if (version !== navigation) return;
+    if (configuring) renderScheduleSettings(data, version);
+    else renderSchedule(data);
+  } catch (error) {
+    if (version !== navigation) return;
+    view.replaceChildren(heading("Расписание"), notice(error.message),
+      button("Повторить", "primary more", () => switchTab(configuring ? "schedule-settings" : "schedule")));
+  }
+}
+
+function switchTab(tab, cached) {
   navigation++;
   for (const node of tabs.querySelectorAll("button")) {
-    if (node.dataset.tab === tab) node.setAttribute("aria-current", "page");
+    if (node.dataset.tab === (tab === "schedule-settings" ? "schedule" : tab)) node.setAttribute("aria-current", "page");
     else node.removeAttribute("aria-current");
   }
   telegram?.BackButton?.hide();
@@ -288,6 +402,9 @@ function switchTab(tab) {
   } else if (tab === "settings") {
     if (overview.group) telegram?.BackButton?.show();
     showSettings();
+  } else if (tab === "schedule" || tab === "schedule-settings") {
+    if (tab === "schedule-settings") telegram?.BackButton?.show();
+    openSchedule(tab === "schedule-settings", navigation, cached);
   } else if (tab === "home") {
     view.replaceChildren(
       element("section", "hero",
@@ -409,6 +526,7 @@ settings.addEventListener("click", () => switchTab("settings"));
 favorites.addEventListener("click", () => switchTab("favorites"));
 telegram?.BackButton?.onClick(() => {
   if (!overview || settings.disabled) return;
+  if (tabs.querySelector('[aria-current="page"]')?.dataset.tab === "schedule") return switchTab("schedule");
   switchTab(!overview.group ? "settings" : tabs.querySelector('[aria-current="page"]') ? "courses" : "home");
 });
 

@@ -41,6 +41,7 @@ jobs:
           # не сохраняется — оставлять так надолго нельзя.
           RELAY_URL: https://moodle-bot-relay.econ-msu-bot.workers.dev
           BOT_SYNC_SECRET: ${{ secrets.BOT_SYNC_SECRET }}
+          CACS_SESSION_COOKIE: ${{ secrets.CACS_SESSION_COOKIE }}
           CHECK_EVERY_MIN: "5"   # интервал cron-job — для текстов бота
           GROUPS_FILE: groups.json
           # состояние хранится в Cloudflare KV (через Worker); локальный файл — временный

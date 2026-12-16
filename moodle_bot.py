@@ -37,6 +37,9 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
+from import_schedule import encode_snapshot
+from sync_schedule import fetch_snapshot
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 MOODLE_URL = os.getenv("MOODLE_URL") or "https://on2026.econ.msu.ru"
@@ -444,6 +447,7 @@ def setup_bot_profile(groups, state):
     ]
     if relay_enabled():
         commands[-1:-1] = [
+            {"command": "schedule", "description": "Расписание занятий"},
             {"command": "saved", "description": "Избранное"},
             {"command": "support", "description": "Поддержка"},
             {"command": "app", "description": "Открыть мини-приложение"},
@@ -715,6 +719,30 @@ def relay(method, path, body=None):
                          headers={"Authorization": f"Bearer {BOT_SYNC_SECRET}"})
     r.raise_for_status()
     return r.json()
+
+
+def refresh_class_schedule(state, cookie, now=None):
+    if not cookie:
+        return
+    hour = int(time.time() if now is None else now) // 3600
+    if state.get("class_schedule_hour") == hour:
+        return
+    state["class_schedule_hour"] = hour
+    try:
+        snapshot = fetch_snapshot(cookie)
+        response = requests.put(
+            RELAY_URL + "/api/class-schedule", data=encode_snapshot(snapshot), timeout=15,
+            headers={"Authorization": f"Bearer {BOT_SYNC_SECRET}", "Content-Type": "application/json"},
+        )
+        response.raise_for_status()
+        if not response.json().get("ok"):
+            raise ValueError("Worker не подтвердил импорт расписания")
+    except requests.RequestException:
+        log.warning("Расписание: ошибка HTTP или подключения к CACS/Worker")
+    except ValueError as exc:
+        log.warning("Расписание: %s", exc)
+    else:
+        log.info("Расписание: %s", "обновлено" if response.json()["changed"] else "без изменений")
 
 
 def sync_telegram(groups, state):
@@ -1315,6 +1343,7 @@ def run(groups, state):
         except (requests.RequestException, ValueError) as e:
             push_error = f"{type(e).__name__}: {e}"
             log.error("Не удалось отправить данные в Worker: %s", e)
+        refresh_class_schedule(state, os.getenv("CACS_SESSION_COOKIE", "").strip())
         save_state(state)
         # итог запуска виден на <RELAY_URL>/status — без доступа к логам Actions
         try:
