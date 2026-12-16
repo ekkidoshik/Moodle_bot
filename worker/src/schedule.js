@@ -126,6 +126,7 @@ export function schedulePage(snapshot, key, subgroup, statistics, electives, off
   if (week < last) nav.push({ text: "Неделя ›", callback_data: `classes:week:${key}:${week + 1}` });
   const keyboard = { inline_keyboard: [
     ...(nav.length ? [nav] : []),
+    [{ text: "📍 Текущая неделя", callback_data: `classes:week:${key}:0` }],
     subgroup === undefined ? subgroupKeyboard(key).inline_keyboard[0] :
       [{ text: "Подгруппа английского", callback_data: `classes:settings:${key}` }],
     ...(coverage?.some(lesson => lesson.statistics) ?
