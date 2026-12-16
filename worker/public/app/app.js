@@ -290,27 +290,39 @@ function renderSchedule(data) {
     }
     return;
   }
-  const week = element("div", "week-picker");
-  week.setAttribute("role", "group");
-  week.setAttribute("aria-label", "Выбрать день");
   const content = element("div", "");
-  const selectDay = (index) => {
-    const day = data.days[index];
-    week.querySelectorAll("button").forEach((item, i) => item.setAttribute("aria-pressed", String(i === index)));
-    const title = element("h2", "schedule-day", fullDayFormat.format(new Date(day.date)));
-    const lessons = !day.available ? notice("На эту дату нет данных официальной выгрузки.") :
-      day.lessons.length ? element("div", "list", ...day.lessons.map(lessonCard)) : notice("Занятий нет.");
-    content.replaceChildren(title, lessons);
+  const weekCount = Math.ceil(data.days.length / 7);
+  let current = 0;
+  const academicWeek = (iso) => {
+    const date = new Date(iso + "T00:00:00Z");
+    const year = date.getUTCMonth() >= 8 ? date.getUTCFullYear() : date.getUTCFullYear() - 1;
+    const sep = new Date(Date.UTC(year, 8, 1));
+    sep.setUTCDate(sep.getUTCDate() - (sep.getUTCDay() + 6) % 7);
+    return Math.floor((date - sep) / 604800000) + 1;
   };
-  data.days.forEach((day, i) => {
-    const date = new Date(day.date);
-    const pick = button("", "day-picker", () => selectDay(i));
-    pick.replaceChildren(element("span", "", weekdayFormat.format(date)), element("strong", "", String(date.getUTCDate())));
-    pick.setAttribute("aria-label", fullDayFormat.format(date));
-    week.append(pick);
-  });
-  view.replaceChildren(title, week, content);
-  selectDay(0);
+  const renderWeek = () => {
+    const days = data.days.slice(current * 7, current * 7 + 7);
+    if (!days.length) {
+      content.replaceChildren(notice("Нет доступного расписания."));
+      return;
+    }
+    const prev = button("‹", "day-picker", () => { current--; renderWeek(); });
+    const next = button("›", "day-picker", () => { current++; renderWeek(); });
+    prev.disabled = current === 0;
+    next.disabled = current >= weekCount - 1;
+    prev.setAttribute("aria-label", "Предыдущая неделя");
+    next.setAttribute("aria-label", "Следующая неделя");
+    const range = days[0].date.split("-").reverse().join(".") + " — " + days.at(-1).date.split("-").reverse().join(".");
+    const nav = element("div", "section-head", prev,
+      element("div", "", element("strong", "", "Неделя " + academicWeek(days[0].date)), element("span", "meta", range)), next);
+    const sections = days.map(day => element("section", "",
+      element("h2", "schedule-day", fullDayFormat.format(new Date(day.date))),
+      !day.available ? notice("Нет данных официальной выгрузки.") :
+        day.lessons.length ? element("div", "list", ...day.lessons.map(lessonCard)) : notice("Занятий нет.")));
+    content.replaceChildren(nav, ...sections);
+  };
+  view.replaceChildren(title, content);
+  renderWeek();
 }
 
 function showScheduleImport() {
