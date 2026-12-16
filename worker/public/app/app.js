@@ -319,7 +319,14 @@ function renderSchedule(data) {
       element("h2", "schedule-day", fullDayFormat.format(new Date(day.date))),
       !day.available ? notice("Нет данных официальной выгрузки.") :
         day.lessons.length ? element("div", "list", ...day.lessons.map(lessonCard)) : notice("Занятий нет.")));
-    content.replaceChildren(nav, ...sections);
+    const today = button("К сегодняшнему дню", "link-button", () => {
+      current = 0;
+      renderWeek();
+      const iso = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Moscow" }).format(new Date());
+      content.querySelector(`[data-schedule-date="${iso}"]`)?.scrollIntoView({ block: "start" });
+    });
+    sections.forEach((section, i) => { section.dataset.scheduleDate = days[i].date; });
+    content.replaceChildren(nav, today, ...sections);
   };
   view.replaceChildren(title, content);
   renderWeek();
