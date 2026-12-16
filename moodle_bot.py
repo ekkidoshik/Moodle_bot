@@ -38,7 +38,7 @@ from datetime import datetime, timedelta, timezone
 import requests
 
 from import_schedule import encode_snapshot
-from sync_schedule import fetch_snapshot
+from sync_schedule import ScheduleRateLimited, fetch_snapshot
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -724,10 +724,14 @@ def relay(method, path, body=None):
 def refresh_class_schedule(state, cookie, now=None):
     if not cookie:
         return
-    hour = int(time.time() if now is None else now) // 3600
+    timestamp = time.time() if now is None else now
+    hour = int(timestamp) // 3600
+    if timestamp < state.get("class_schedule_retry_after", 0):
+        return
     if state.get("class_schedule_hour") == hour:
         return
     state["class_schedule_hour"] = hour
+    state.pop("class_schedule_retry_after", None)
     try:
         snapshot = fetch_snapshot(cookie)
         response = requests.put(
@@ -737,6 +741,10 @@ def refresh_class_schedule(state, cookie, now=None):
         response.raise_for_status()
         if not response.json().get("ok"):
             raise ValueError("Worker не подтвердил импорт расписания")
+    except ScheduleRateLimited as exc:
+        state["class_schedule_retry_after"] = (time.time() if now is None else now) + exc.delay
+        log.warning("Расписание: %s. Следующая попытка не раньше чем через %d мин.",
+                    exc, int((exc.delay + 59) // 60))
     except requests.RequestException:
         log.warning("Расписание: ошибка HTTP или подключения к CACS/Worker")
     except ValueError as exc:

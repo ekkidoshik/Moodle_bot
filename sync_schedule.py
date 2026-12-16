@@ -1,10 +1,11 @@
 """Read the authenticated CACS table and normalize its rows for the bot."""
 
-from datetime import date
+from datetime import date, timezone
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 import os
 import re
-from time import monotonic
+from time import monotonic, sleep, time
 
 import requests
 
@@ -16,6 +17,8 @@ SCHEDULE_URL = ORIGIN + "/cacs"
 GRID_URL = ORIGIN + "/Teacher/GetData"
 PAGE_SIZE = 100
 MAX_PAGES = 60
+PAGE_INTERVAL = 1.5
+DEFAULT_COOLDOWN = 3600
 MONTHS = "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split()
 FIELDS = {
     "Дата": "datestr",
@@ -66,24 +69,45 @@ def schedule_period(html):
     return start, end
 
 
-def check_response(response):
+class ScheduleRateLimited(ValueError):
+    def __init__(self, source, retry_after):
+        delay = DEFAULT_COOLDOWN
+        if retry_after:
+            try:
+                delay = int(retry_after)
+            except ValueError:
+                try:
+                    retry_time = parsedate_to_datetime(retry_after)
+                    if retry_time.tzinfo is None:
+                        retry_time = retry_time.replace(tzinfo=timezone.utc)
+                    delay = retry_time.timestamp() - time()
+                except (TypeError, ValueError, OverflowError):
+                    pass
+        self.delay = max(60, delay)
+        super().__init__(f"CACS ограничил запросы на этапе «{source}» (HTTP 429)")
+
+
+def check_response(response, source):
+    if response.status_code == 429:
+        raise ScheduleRateLimited(source, response.headers.get("Retry-After"))
     if response.is_redirect or response.status_code in {401, 403}:
         raise ValueError("CACS требует действующую авторизованную сессию")
     if not response.ok:
-        raise ValueError(f"CACS вернул HTTP {response.status_code}")
+        raise ValueError(f"CACS вернул HTTP {response.status_code} на этапе «{source}»")
 
 
 def fetch_snapshot(cookie):
-    deadline = monotonic() + 75
+    deadline = monotonic() + 120
     with requests.Session() as session:
         session.headers.update({"Cookie": cookie, "Referer": SCHEDULE_URL})
         page = session.get(SCHEDULE_URL, allow_redirects=False, timeout=10)
-        check_response(page)
+        check_response(page, "открытие расписания")
         start, end = schedule_period(page.text)
         records = []
         seen = set()
         total = None
         for number in range(1, MAX_PAGES + 1):
+            sleep(PAGE_INTERVAL)
             remaining = deadline - monotonic()
             if remaining <= 0:
                 raise ValueError("CACS не вернул все страницы за отведённое время")
@@ -92,7 +116,7 @@ def fetch_snapshot(cookie):
                 headers={"X-Requested-With": "XMLHttpRequest", "Accept": "application/json"},
                 allow_redirects=False, timeout=min(remaining, 10),
             )
-            check_response(response)
+            check_response(response, f"страница таблицы {number}")
             try:
                 payload = response.json()
             except ValueError:
