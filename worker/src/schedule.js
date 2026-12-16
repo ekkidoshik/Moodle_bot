@@ -8,6 +8,25 @@ const dayLabel = new Intl.DateTimeFormat("ru-RU", {
   weekday: "long", day: "numeric", month: "long", timeZone: "UTC",
 });
 
+export function validScheduleSnapshot(snapshot) {
+  const date = /^\d{4}-\d{2}-\d{2}$/;
+  const time = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+  if (snapshot?.hasElectiveCycles !== true || typeof snapshot.from !== "string" ||
+      typeof snapshot.through !== "string" || !date.test(snapshot.from) || !date.test(snapshot.through) ||
+      snapshot.from > snapshot.through) return false;
+  return Object.keys(SCHEDULE_GROUPS).every(key => {
+    const lessons = snapshot.groups?.[key];
+    return Array.isArray(lessons) && lessons.every(lesson =>
+      lesson && typeof lesson.date === "string" && date.test(lesson.date) &&
+      lesson.date >= snapshot.from && lesson.date <= snapshot.through &&
+      typeof lesson.time === "string" && time.test(lesson.time) &&
+      ["title", "teacher", "room"].every(field => typeof lesson[field] === "string" && lesson[field].length <= 240) &&
+      lesson.title.trim() && [0, 1, 2].includes(lesson.subgroup) &&
+      (lesson.statistics === undefined || [1, 2].includes(lesson.statistics)) &&
+      (lesson.elective === undefined || (typeof lesson.elective === "string" && /^[a-f0-9]{16}$/.test(lesson.elective))));
+  });
+}
+
 export function subgroupKeyboard(key) {
   return { inline_keyboard: [
     [1, 2].map(n => ({ text: `Подгруппа ${n}`, callback_data: `classes:pick:${key}:${n}` })),

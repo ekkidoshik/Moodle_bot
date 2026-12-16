@@ -28,7 +28,7 @@
 
 import {
   ELECTIVES_LABEL, SCHEDULE_GROUPS, SCHEDULE_KEY, electiveEditor, electiveOptions, scheduleDays, schedulePage,
-  statisticsKeyboard, subgroupKeyboard,
+  statisticsKeyboard, subgroupKeyboard, validScheduleSnapshot,
 } from "./schedule.js";
 
 const BTN_SCHEDULE = "📅 Расписание";
@@ -69,7 +69,7 @@ export default {
     ORIGIN = url.origin;
 
     if ((request.method === "GET" && url.pathname.startsWith("/mini-api/")) ||
-        (request.method === "POST" && ["/mini-api/group", "/mini-api/support", "/mini-api/favorites", "/mini-api/file", "/mini-api/schedule"].includes(url.pathname)) ||
+        (request.method === "POST" && ["/mini-api/group", "/mini-api/support", "/mini-api/favorites", "/mini-api/file", "/mini-api/schedule", "/mini-api/schedule-import"].includes(url.pathname)) ||
         (request.method === "DELETE" && url.pathname === "/mini-api/favorites")) {
       return miniAppData(request, url, env);
     }
@@ -153,8 +153,7 @@ export default {
         } catch {
           return new Response("Invalid JSON", { status: 400 });
         }
-        if (snapshot?.hasElectiveCycles !== true || !snapshot.from || !snapshot.through ||
-            !Object.keys(SCHEDULE_GROUPS).every(key => Array.isArray(snapshot.groups?.[key]))) {
+        if (!validScheduleSnapshot(snapshot)) {
           return new Response("Invalid schedule snapshot", { status: 400 });
         }
         const changed = await env.BOT_KV.get(SCHEDULE_KEY) !== value;
@@ -314,9 +313,22 @@ async function miniAppData(request, url, env) {
   const [catalog, previous] = await Promise.all([getCatalog(env), getSub(env, chatId)]);
   if (!catalog) return respond({ error: "Каталог Moodle ещё загружается." }, 503);
   const body = request.method === "POST" ? await request.json().catch(() => null) : null;
+  if (route === "schedule-import" && request.method === "POST") {
+    if (!isAdmin(catalog, chatId)) return respond({ error: "Импорт доступен администратору." }, 403);
+    if (!validScheduleSnapshot(body) || !Object.keys(SCHEDULE_GROUPS).every(key => body.groups[key].length)) {
+      return respond({ error: "Нужен снимок расписания со строками всех четырёх групп." }, 400);
+    }
+    const value = JSON.stringify(body);
+    if (new TextEncoder().encode(value).length > 1024 * 1024) return respond({ error: "Снимок слишком большой." }, 413);
+    if (await env.BOT_KV.get(SCHEDULE_KEY)) {
+      return respond({ error: "Расписание уже загружено. Откройте его заново." }, 409);
+    }
+    await env.BOT_KV.put(SCHEDULE_KEY, value);
+    return respond({ ok: true });
+  }
   if (route === "schedule") {
     if (!catalog.groups.some(group => group.key === previous?.g)) return respond({ error: "Сначала выберите группу." }, 403);
-    return miniAppSchedule(env, chatId, previous, body, request.method === "POST", respond);
+    return miniAppSchedule(env, chatId, previous, body, request.method === "POST", isAdmin(catalog, chatId), respond);
   }
   if (route === "support" && request.method === "POST") {
     if (body?.uploadAccess === true) {
@@ -393,7 +405,7 @@ async function miniAppData(request, url, env) {
   });
 }
 
-async function miniAppSchedule(env, chatId, sub, body, updating, respond) {
+async function miniAppSchedule(env, chatId, sub, body, updating, admin, respond) {
   const key = sub.g;
   if (!Object.hasOwn(SCHEDULE_GROUPS, key)) return respond({ error: "Расписание для вашей группы пока недоступно." }, 404);
   const storage = `class-electives:${chatId}`;
@@ -427,7 +439,7 @@ async function miniAppSchedule(env, chatId, sub, body, updating, respond) {
     if (sub.a !== english || sub.ms !== statistics) await putSub(env, chatId, { ...sub, a: english, ms: statistics });
   }
   return respond({
-    group: key, ready, hasStatistics, english: english ?? 0, statistics: statistics ?? 0,
+    group: key, ready, canImport: admin && !snapshot, hasStatistics, english: english ?? 0, statistics: statistics ?? 0,
     electives: options.map(option => ({ ...option, selected: selected.has(option.id) })),
     days: ready ? scheduleDays(snapshot, key, english, statistics, selected) : [],
   });

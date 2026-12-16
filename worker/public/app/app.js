@@ -285,6 +285,9 @@ function renderSchedule(data) {
   const title = element("div", "section-head schedule-head", heading("Расписание"), settingsButton);
   if (!data.ready) {
     view.replaceChildren(title, notice("Расписание ещё не загружено. Попробуйте позже."));
+    if (data.canImport) {
+      view.append(button("Загрузить снимок расписания", "row secondary", showScheduleImport));
+    }
     return;
   }
   const week = element("div", "week-picker");
@@ -308,6 +311,39 @@ function renderSchedule(data) {
   });
   view.replaceChildren(title, week, content);
   selectDay(0);
+}
+
+function showScheduleImport() {
+  const version = ++navigation;
+  const input = element("textarea", "group-select");
+  input.rows = 7;
+  input.spellcheck = false;
+  const submit = element("button", "primary more", "Загрузить расписание");
+  submit.type = "submit";
+  const status = element("p", "settings-status");
+  status.setAttribute("role", "status");
+  const form = element("form", "settings-card",
+    element("label", "group-label", "Снимок расписания (JSON)", input), submit, status);
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    submit.disabled = true;
+    try {
+      let payload;
+      try {
+        payload = JSON.parse(input.value);
+      } catch {
+        throw new Error("Вставьте снимок расписания в формате JSON.");
+      }
+      await api("schedule-import", {}, payload);
+      if (version === navigation) switchTab("schedule");
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  view.replaceChildren(button("К расписанию", "back", () => switchTab("schedule")), heading("Загрузка расписания"), form);
 }
 
 function renderScheduleSettings(data, version) {
