@@ -18,7 +18,7 @@ GROUPS = {
     "m104": ("м104", "м(ая)26-04"),
     "m105": ("м105", "м(ая)26-05"),
 }
-COLUMNS = {"Дата", "Время", "Сектор", "Аудитория", "Цикл", "Дисциплина", "Преподаватели", "Группы"}
+COLUMNS = {"Дата", "Время", "Аудитория", "Цикл", "Дисциплина", "Преподаватели", "Группы"}
 ELECTIVE_CYCLE = re.compile(r"^(?:факультатив|фак-вы|дисц(?:иплины)?\.?\s+по\s+выб|дисциплины\s+\d+\s+кредит)")
 
 
@@ -56,9 +56,6 @@ def build_snapshot(rows, start, end, *, require_all_groups=True):
                 continue
             time = datetime.strptime(row["Время"].strip(), "%H:%M").strftime("%H:%M")
             room = row["Аудитория"].strip()
-            sector = row["Сектор"].strip()
-            if room and sector:
-                room = f"{sector}-{room}"
             title = " ".join(row["Дисциплина"].split())
             teacher = " ".join(row["Преподаватели"].split())
             elective = ELECTIVE_CYCLE.match(" ".join(row["Цикл"].casefold().split()))
@@ -82,6 +79,7 @@ def build_snapshot(rows, start, end, *, require_all_groups=True):
         raise ValueError("Нет занятий для групп: " + ", ".join(missing) + ". Проверьте комплект страниц.")
     return {
         "hasElectiveCycles": True,
+        "roomOnly": True,
         "from": start.isoformat(),
         "through": end.isoformat(),
         "groups": {key: [items[item] for item in sorted(items)] for key, items in lessons.items()},

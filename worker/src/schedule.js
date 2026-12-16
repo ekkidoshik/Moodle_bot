@@ -84,7 +84,10 @@ export function scheduleDays(snapshot, key, subgroup, statistics, electives, now
         !(!statistics || !lesson.statistics || lesson.statistics === statistics) ||
         (lesson.elective && !electives.has(lesson.elective))) continue;
     if (!byDate.has(lesson.date)) byDate.set(lesson.date, []);
-    byDate.get(lesson.date).push(lesson);
+    // В ранних выгрузках сектор A–E был записан перед номером аудитории.
+    byDate.get(lesson.date).push(snapshot.roomOnly ? lesson : {
+      ...lesson, room: lesson.room.replace(/^[A-E]-/i, ""),
+    });
   }
   return Array.from({ length: 7 }, (_, i) => {
     const date = new Date(start + "T00:00:00Z");
