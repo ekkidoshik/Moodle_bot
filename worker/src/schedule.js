@@ -89,8 +89,11 @@ export function scheduleDays(snapshot, key, subgroup, statistics, electives, now
       ...lesson, room: lesson.room.replace(/^[A-E]-/i, ""),
     });
   }
-  return Array.from({ length: 7 }, (_, i) => {
-    const date = new Date(start + "T00:00:00Z");
+  const first = snapshot?.from && snapshot.from > start ? snapshot.from : start;
+  const last = snapshot?.through || first;
+  const count = Math.max(0, Math.round((Date.parse(last) - Date.parse(first)) / 86400000) + 1);
+  return Array.from({ length: count }, (_, i) => {
+    const date = new Date(first + "T00:00:00Z");
     date.setUTCDate(date.getUTCDate() + i);
     const iso = date.toISOString().slice(0, 10);
     return {
@@ -104,13 +107,8 @@ export function scheduleDays(snapshot, key, subgroup, statistics, electives, now
 
 export function schedulePage(snapshot, key, subgroup, statistics, electives, offset, escape, now = new Date()) {
   const days = scheduleDays(snapshot, key, subgroup, statistics, electives, now);
-  const { date, available, lessons: rows } = days[offset];
   const coverage = snapshot?.groups?.[key];
-  const buttons = [];
-  if (offset > 0) buttons.push({ text: "‹ День", callback_data: `classes:day:${key}:${offset - 1}` });
-  if (offset < days.length - 1) buttons.push({ text: "День ›", callback_data: `classes:day:${key}:${offset + 1}` });
   const keyboard = { inline_keyboard: [
-    buttons,
     subgroup === undefined ? subgroupKeyboard(key).inline_keyboard[0] :
       [{ text: "Подгруппа английского", callback_data: `classes:settings:${key}` }],
     ...(coverage?.some(lesson => lesson.statistics) ?
@@ -120,27 +118,30 @@ export function schedulePage(snapshot, key, subgroup, statistics, electives, off
       [[{ text: ELECTIVES_LABEL, callback_data: `electives:open:${key}` }]] : []),
   ] };
 
-  const heading = `<b>${SCHEDULE_GROUPS[key].toUpperCase()} · ${dayLabel.format(new Date(date))}</b>`;
+  const heading = `<b>${SCHEDULE_GROUPS[key].toUpperCase()} · Расписание</b>`;
   if (!snapshot?.hasElectiveCycles) return { text: heading + "\n\nРасписание ещё не загружено. Попробуйте позже.", keyboard };
-  if (!available) {
-    return { text: heading + "\n\nНа эту дату нет данных официальной выгрузки.", keyboard };
-  }
-
-  const lessons = rows.map(lesson =>
-    `<b>${escape(lesson.time)} · ${escape(lesson.title)}</b>` +
-    (lesson.subgroup ? ` · подгруппа ${lesson.subgroup}` : "") +
-    (lesson.statistics ? ` · ${lesson.statistics === 2 ? "п/пан" : "своя группа"}` : "") +
-    `\nАудитория: ${escape(lesson.room || "не указана")}\n${escape(lesson.teacher || "Преподаватель не указан")}`);
+  const visible = days.filter(day => day.available && day.lessons.length);
+  if (!visible.length) return { text: heading + "\n\nПредстоящих занятий в официальной выгрузке нет.", keyboard };
   const pages = [];
   let page = heading;
-  for (const lesson of lessons) {
-    if (page !== heading && page.length + lesson.length + 2 > 4000) {
-      pages.push(page);
-      page = heading;
+  for (const day of visible) {
+    const label = `<b>${dayLabel.format(new Date(day.date))}</b>`;
+    let dayStarted = false;
+    for (const lesson of day.lessons) {
+      const row = `<b>${escape(lesson.time)} · ${escape(lesson.title)}</b>` +
+        (lesson.subgroup ? ` · подгруппа ${lesson.subgroup}` : "") +
+        (lesson.statistics ? ` · ${lesson.statistics === 2 ? "п/пан" : "своя группа"}` : "") +
+        `\nАудитория: ${escape(lesson.room || "не указана")}\n${escape(lesson.teacher || "Преподаватель не указан")}`;
+      let block = (dayStarted ? "" : label + "\n") + row;
+      if (page.length + block.length + 2 > 3900 && page !== heading) {
+        pages.push(page);
+        page = heading;
+        block = label + "\n" + row;
+      }
+      page += "\n\n" + block;
+      dayStarted = true;
     }
-    page += "\n\n" + lesson;
   }
-  if (!lessons.length) page += "\n\nЗанятий нет.";
   pages.push(page);
   return { text: pages.at(-1), previous: pages.slice(0, -1), keyboard };
 }
