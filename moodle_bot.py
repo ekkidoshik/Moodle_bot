@@ -722,16 +722,19 @@ def relay(method, path, body=None):
     return r.json()
 
 
-def refresh_class_schedule(state, cookie, now=None):
+def refresh_class_schedule(state, cookie, now=None, force=False):
     if not cookie:
         return
     timestamp = time.time() if now is None else now
-    hour = int(timestamp) // 3600
+    slot = int(timestamp) // 1800
     if timestamp < state.get("class_schedule_retry_after", 0):
+        log.info("Расписание: действует защитная пауза до следующей попытки")
         return
-    if state.get("class_schedule_hour") == hour:
+    if not force and state.get("class_schedule_slot") == slot:
         return
-    state["class_schedule_hour"] = hour
+    state["class_schedule_slot"] = slot
+    if force:
+        log.info("Расписание: принудительная проверка")
     state.pop("class_schedule_retry_after", None)
     session_key = "class_schedule_session_encrypted"
     cipher = schedule_session_cipher(cookie, BOT_SYNC_SECRET)
@@ -783,7 +786,7 @@ def refresh_class_schedule(state, cookie, now=None):
                 retry_after = response.headers.get("Retry-After", "")
                 if retry_after.isdigit():
                     delay = max(delay, int(retry_after))
-            state.pop("class_schedule_hour", None)
+            state.pop("class_schedule_slot", None)
             state["class_schedule_retry_after"] = (time.time() if now is None else now) + delay
             log.info("Расписание: повторная попытка не раньше чем через %d мин.", (delay + 59) // 60)
     except ValueError as exc:
@@ -1390,7 +1393,8 @@ def run(groups, state):
         except (requests.RequestException, ValueError) as e:
             push_error = f"{type(e).__name__}: {e}"
             log.error("Не удалось отправить данные в Worker: %s", e)
-        refresh_class_schedule(state, os.getenv("CACS_SESSION_COOKIE", "").strip())
+        refresh_class_schedule(state, os.getenv("CACS_SESSION_COOKIE", "").strip(),
+                               force=os.getenv("FORCE_SCHEDULE", "").lower() == "true")
         save_state(state)
         # итог запуска виден на <RELAY_URL>/status — без доступа к логам Actions
         try:
