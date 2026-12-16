@@ -36,9 +36,10 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import requests
+from cryptography.fernet import InvalidToken
 
 from import_schedule import encode_snapshot
-from sync_schedule import ScheduleRateLimited, fetch_snapshot
+from sync_schedule import ScheduleAuthRequired, ScheduleRateLimited, fetch_snapshot, schedule_session_cipher
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -732,8 +733,32 @@ def refresh_class_schedule(state, cookie, now=None):
         return
     state["class_schedule_hour"] = hour
     state.pop("class_schedule_retry_after", None)
+    session_key = "class_schedule_session_encrypted"
+    cipher = schedule_session_cipher(cookie, BOT_SYNC_SECRET)
+    encrypted = state.get(session_key)
+    active_cookie = cookie
+    if isinstance(encrypted, str):
+        try:
+            active_cookie = cipher.decrypt(encrypted.encode()).decode()
+        except (InvalidToken, UnicodeError):
+            state.pop(session_key, None)
     try:
-        snapshot = fetch_snapshot(cookie)
+        try:
+            snapshot, renewed_cookie = fetch_snapshot(active_cookie)
+        except ScheduleAuthRequired as exc:
+            if active_cookie == cookie:
+                raise
+            state.pop(session_key, None)
+            if not exc.opening:
+                raise
+            log.info("Сессия ЭФ МГУ: сохранённый cookie отклонён, проверяю исходный секрет")
+            active_cookie = cookie
+            snapshot, renewed_cookie = fetch_snapshot(active_cookie)
+        if active_cookie != cookie:
+            log.info("Сессия ЭФ МГУ: сохранённый cookie принят")
+        if renewed_cookie != active_cookie:
+            state[session_key] = cipher.encrypt(renewed_cookie.encode()).decode()
+            log.info("Сессия ЭФ МГУ: получен и зашифрован новый cookie")
         response = requests.put(
             RELAY_URL + "/api/class-schedule", data=encode_snapshot(snapshot), timeout=15,
             headers={"Authorization": f"Bearer {BOT_SYNC_SECRET}", "Content-Type": "application/json"},

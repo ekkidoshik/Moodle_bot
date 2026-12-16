@@ -1,13 +1,18 @@
 """Read the authenticated CACS table and normalize its rows for the bot."""
 
+from base64 import urlsafe_b64encode
 from datetime import date, timezone
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
+from http.cookies import CookieError, SimpleCookie
 import os
 import re
 from time import monotonic, sleep, time
 
 import requests
+from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from import_schedule import GROUPS, build_snapshot, statistics_codes
 
@@ -91,28 +96,64 @@ class ScheduleRateLimited(ValueError):
         super().__init__(f"CACS ограничил запросы на этапе «{source}» (HTTP 429)")
 
 
-def check_response(response, source):
+class ScheduleAuthRequired(ValueError):
+    def __init__(self, opening):
+        self.opening = opening
+        super().__init__("CACS требует действующую авторизованную сессию")
+
+
+def schedule_session_cipher(seed, worker_secret):
+    # Исходный cookie остаётся в GitHub Secret. Одного секрета Worker для расшифровки недостаточно.
+    key = HKDF(algorithm=hashes.SHA256(), length=32, salt=worker_secret.encode(),
+               info=b"moodle-bot/cacs-session/v1").derive(seed.encode())
+    return Fernet(urlsafe_b64encode(key))
+
+
+def check_response(response, source, *, opening=False):
     if response.status_code == 429:
         raise ScheduleRateLimited(source, response.headers.get("Retry-After"))
     if response.is_redirect or response.status_code in {401, 403}:
-        raise ValueError("CACS требует действующую авторизованную сессию")
+        raise ScheduleAuthRequired(opening)
     if not response.ok:
         raise ValueError(f"CACS вернул HTTP {response.status_code} на этапе «{source}»")
 
 
 def fetch_snapshot(cookie):
     deadline = monotonic() + 120
+    jar = SimpleCookie()
+    try:
+        jar.load(cookie)
+    except CookieError:
+        raise ValueError("Некорректный формат cookie CACS") from None
+    if not jar:
+        raise ValueError("Некорректный формат cookie CACS")
+    values = {name: morsel.coded_value for name, morsel in jar.items()}
     with requests.Session() as session:
         session.headers.update({"Cookie": cookie, "Referer": SCHEDULE_URL})
+
+        def renew_cookie(response, **_):
+            if response.status_code != 200:
+                return
+            changed = False
+            for item in response.cookies:
+                if (item.name in values and item.value and not item.is_expired(time()) and
+                        item.value != values[item.name]):
+                    values[item.name] = item.value
+                    changed = True
+            if changed:
+                session.headers["Cookie"] = "; ".join(f"{name}={value}" for name, value in values.items())
+
+        session.hooks["response"].append(renew_cookie)
         page = session.get(SCHEDULE_URL, allow_redirects=False, timeout=10)
-        check_response(page, "открытие расписания")
+        check_response(page, "открытие расписания", opening=True)
         start, end = schedule_period(page.text)
         budget = iter(range(MAX_GRID_REQUESTS))
         records = [row for code in GROUP_FILTERS for row in fetch_group_rows(session, code, deadline, budget)]
+        renewed = session.headers["Cookie"]
     snapshot = build_snapshot(records, start, end, require_all_groups=False)
     if not any(snapshot["groups"].values()):
         raise ValueError("В текущем расписании CACS нет ни одной пары для групп бота")
-    return snapshot
+    return snapshot, renewed
 
 
 def fetch_group_rows(session, code, deadline, budget):
@@ -172,7 +213,7 @@ if __name__ == "__main__":
     if not cookie:
         raise SystemExit("Задайте CACS_SESSION_COOKIE для проверки доступа.")
     try:
-        snapshot = fetch_snapshot(cookie)
+        snapshot, _ = fetch_snapshot(cookie)
     except requests.RequestException:
         raise SystemExit("Ошибка подключения к CACS.") from None
     except ValueError as exc:
