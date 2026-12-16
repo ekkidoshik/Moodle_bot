@@ -3,6 +3,12 @@ name: Moodle Telegram Bot
 # Запускается внешним cron-job раз в 5 минут через workflow_dispatch.
 on:
   workflow_dispatch:
+    inputs:
+      force_schedule:
+        description: 'Принудительно обновить расписание занятий'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -42,6 +48,7 @@ jobs:
           RELAY_URL: https://moodle-bot-relay.econ-msu-bot.workers.dev
           BOT_SYNC_SECRET: ${{ secrets.BOT_SYNC_SECRET }}
           CACS_SESSION_COOKIE: ${{ secrets.CACS_SESSION_COOKIE }}
+          FORCE_SCHEDULE: ${{ inputs.force_schedule }}
           CHECK_EVERY_MIN: "5"   # интервал cron-job — для текстов бота
           GROUPS_FILE: groups.json
           # состояние хранится в Cloudflare KV (через Worker); локальный файл — временный
