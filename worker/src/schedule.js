@@ -22,6 +22,8 @@ export function validScheduleSnapshot(snapshot) {
       typeof lesson.time === "string" && time.test(lesson.time) &&
       ["title", "teacher", "room"].every(field => typeof lesson[field] === "string" && lesson[field].length <= 240) &&
       lesson.title.trim() && [0, 1, 2].includes(lesson.subgroup) &&
+      (lesson.kind === undefined || (typeof lesson.kind === "string" && lesson.kind.length <= 80 &&
+        lesson.kind.trim() === lesson.kind && !!lesson.kind && !/[\r\n]/.test(lesson.kind))) &&
       (lesson.statistics === undefined || [1, 2].includes(lesson.statistics)) &&
       (lesson.elective === undefined || (typeof lesson.elective === "string" && /^[a-f0-9]{16}$/.test(lesson.elective))));
   });
@@ -154,6 +156,7 @@ export function schedulePage(snapshot, key, subgroup, statistics, electives, off
       const row = `<b>${escape(lesson.time)} · ${escape(lesson.title)}</b>` +
         (lesson.subgroup ? ` · подгруппа ${lesson.subgroup}` : "") +
         (lesson.statistics ? ` · ${lesson.statistics === 2 ? "п/пан" : "своя группа"}` : "") +
+        (lesson.kind ? `\n${escape(lesson.kind)}` : "") +
         `\nАудитория: ${escape(lesson.room || "не указана")}\n${escape(lesson.teacher || "Преподаватель не указан")}`;
       let block = row;
       if (page.length + block.length + 2 > 3900 && page !== heading) {

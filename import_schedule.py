@@ -22,6 +22,49 @@ COLUMNS = {"Дата", "Время", "Аудитория", "Цикл", "Дисц
 ELECTIVE_CYCLE = re.compile(r"^(?:факультатив|фак-вы|дисц(?:иплины)?\.?\s+по\s+выб|дисциплины\s+\d+\s+кредит)")
 
 
+# Названия вида занятия в CSV и текстовых полях таблицы CACS.
+KIND_HEADERS = ("Вид занятия", "Тип занятия", "Вид занятий", "Тип занятий",
+                "Форма занятия", "Форма занятий", "Вид", "Тип")
+KIND_LABELS = {
+    "лекция": "Лекция", "лек": "Лекция", "лекц": "Лекция", "л": "Лекция", "лекционное занятие": "Лекция",
+    "семинар": "Семинар", "сем": "Семинар", "семин": "Семинар", "с": "Семинар", "семинарское занятие": "Семинар",
+    "консультация": "Консультация", "конс": "Консультация", "консульт": "Консультация", "кон": "Консультация",
+    "экзамен": "Экзамен", "экз": "Экзамен", "зачет": "Зачёт", "зач": "Зачёт",
+    "дифференцированный зачет": "Дифференцированный зачёт", "диф зачет": "Дифференцированный зачёт",
+    "практическое занятие": "Практическое занятие", "практика": "Практика", "практ": "Практическое занятие", "практич": "Практическое занятие",
+    "лабораторная работа": "Лабораторная работа", "лабораторное занятие": "Лабораторное занятие",
+    "лаб": "Лабораторное занятие", "контрольная работа": "Контрольная работа",
+    "коллоквиум": "Коллоквиум", "пересдача": "Пересдача", "лекция-семинар": "Лекция-семинар",
+}
+
+
+def known_lesson_kind(value, *, allow_short=False):
+    if not isinstance(value, str):
+        return ""
+    token = " ".join(value.casefold().replace("ё", "е").split()).rstrip(".")
+    if len(token) < 2 and not allow_short:
+        return ""
+    return KIND_LABELS.get(token, "")
+
+
+def lesson_kind(value):
+    if not isinstance(value, str):
+        return ""
+    value = " ".join(value.split())
+    if not value or len(value) > 80 or not any(c.isalpha() for c in value) or value in {"-", "—"}:
+        return ""
+    return known_lesson_kind(value, allow_short=True) or value[0].upper() + value[1:]
+
+
+def csv_lesson_kind(row):
+    headers = {str(key).strip().casefold(): value for key, value in row.items()}
+    for key in KIND_HEADERS:
+        kind = lesson_kind(headers.get(key.casefold()))
+        if kind:
+            return kind
+    return ""
+
+
 def statistics_codes(english):
     prefix, number = english.replace("(ая)", "(матст)").rsplit("-", 1)
     return f"{prefix}-{number}", f"{prefix}-п/пан"
@@ -62,6 +105,7 @@ def build_snapshot(rows, start, end, *, require_all_groups=True):
             room = row["Аудитория"].strip()
             title = " ".join(row["Дисциплина"].split())
             teacher = " ".join(row["Преподаватели"].split())
+            kind = csv_lesson_kind(row)
             elective = ELECTIVE_CYCLE.match(" ".join(row["Цикл"].casefold().split()))
             if not title:
                 raise ValueError("У занятия нет названия")
@@ -70,11 +114,13 @@ def build_snapshot(rows, start, end, *, require_all_groups=True):
             for subgroup in subgroups or [0]:
                 lesson = dict(date=day.isoformat(), time=time, room=room, title=title,
                               teacher=teacher, subgroup=subgroup)
+                if kind:
+                    lesson["kind"] = kind
                 if own_statistics != half_statistics:
                     lesson["statistics"] = 1 if own_statistics else 2
                 if elective and not (subgroups or own_statistics or half_statistics):
                     lesson["elective"] = sha256(title.casefold().encode()).hexdigest()[:16]
-                identity = (lesson["date"], time, title, subgroup, lesson.get("statistics", 0), room, teacher)
+                identity = (lesson["date"], time, title, subgroup, lesson.get("statistics", 0), room, teacher, kind)
                 previous = lessons[key].get(identity)
                 if previous is None or "elective" not in lesson:
                     lessons[key][identity] = lesson

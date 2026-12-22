@@ -5,6 +5,7 @@ from datetime import date, timezone
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from http.cookies import CookieError, SimpleCookie
+import logging
 import os
 import re
 from time import monotonic, sleep, time
@@ -14,7 +15,7 @@ from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-from import_schedule import GROUPS, build_snapshot, statistics_codes
+from import_schedule import GROUPS, KIND_HEADERS, build_snapshot, known_lesson_kind, lesson_kind, statistics_codes
 
 
 ORIGIN = "https://my.econ.msu.ru"
@@ -39,6 +40,40 @@ GROUP_FILTERS = tuple(dict.fromkeys(
     code for group, english in GROUPS.values()
     for code in (group, english, *statistics_codes(english))
 ))
+
+
+
+# Recognize the type in the authorized grid response, without deriving it from
+# the subject, teacher, group size or the lesson's position in the timetable.
+# CACS may return a named column or an opaque field with a text label.
+KIND_FIELD_NAMES = {re.sub(r"[^\w]", "", name.casefold()).replace("_", "") for name in (
+    *KIND_HEADERS, "LessonType", "LessonTypeName", "ClassType", "ClassTypeName",
+    "ActivityType", "ActivityTypeName", "EventType", "EventTypeName",
+    "LessonKind", "LessonKindName", "TypeName", "KindName", "StudyType", "StudyTypeName",
+    "SessionType", "SessionTypeName", "TrainingType", "TrainingTypeName",
+)}
+NON_KIND_FIELDS = set(FIELDS.values()) | {"UID", "SectorName", "Sector", "C2", "D2"}
+
+
+def grid_lesson_kind(row):
+    explicit = []
+    detected = []
+    for field, value in row.items():
+        if field in NON_KIND_FIELDS or not isinstance(value, str):
+            continue
+        name = re.sub(r"[^\w]", "", field.casefold()).replace("_", "")
+        if name in KIND_FIELD_NAMES:
+            kind = lesson_kind(value)
+            if kind:
+                explicit.append((field, kind))
+        else:
+            kind = known_lesson_kind(value)
+            if kind:
+                detected.append((field, kind))
+    candidates = explicit or detected
+    if candidates and len({kind for _, kind in candidates}) == 1:
+        return candidates[0]
+    return None, ""
 
 
 class ScheduleHeader(HTMLParser):
@@ -151,6 +186,11 @@ def fetch_snapshot(cookie):
         records = [row for code in GROUP_FILTERS for row in fetch_group_rows(session, code, deadline, budget)]
         renewed = session.headers["Cookie"]
     snapshot = build_snapshot(records, start, end, require_all_groups=False)
+    lessons = [lesson for group in snapshot["groups"].values() for lesson in group]
+    typed = sum(bool(lesson.get("kind")) for lesson in lessons)
+    fields = sorted({row["_kind_field"] for row in records if row.get("_kind_field")})
+    logging.getLogger(__name__).info("CACS: вид занятия получен для %d из %d пар; поля: %s",
+                                    typed, len(lessons), ", ".join(fields) or "не найдены")
     if not any(snapshot["groups"].values()):
         raise ValueError("В текущем расписании CACS нет ни одной пары для групп бота")
     return snapshot, renewed
@@ -200,7 +240,12 @@ def fetch_group_rows(session, code, deadline, budget):
             if uid is None or str(uid) in seen:
                 raise ValueError("CACS вернул строки без идентификаторов или повторил страницу")
             seen.add(str(uid))
-            yield {label: str(row[field] or "") for label, field in FIELDS.items()}
+            record = {label: str(row[field] or "") for label, field in FIELDS.items()}
+            field, kind = grid_lesson_kind(row)
+            if kind:
+                record["Вид занятия"] = kind
+                record["_kind_field"] = field
+            yield record
         if len(seen) == total:
             return
         if len(seen) > total or not page_rows:

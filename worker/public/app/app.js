@@ -275,6 +275,7 @@ function lessonCard(lesson) {
   return element("article", "row lesson",
     element("time", "date lesson-time", lesson.time),
     element("div", "", element("strong", "", lesson.title),
+      ...(lesson.kind ? [element("span", "meta", lesson.kind)] : []),
       element("span", "meta", `Аудитория: ${lesson.room || "не указана"}`),
       element("span", "meta", teacher),
       ...(variant ? [element("span", "lesson-variant", variant)] : [])));
